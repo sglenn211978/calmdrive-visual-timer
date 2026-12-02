@@ -5,6 +5,7 @@ import com.calmdrive.visualtimer.data.PreferencesRepository
 import com.calmdrive.visualtimer.model.DEFAULT_ROUTINES
 import com.calmdrive.visualtimer.model.NumberMode
 import com.calmdrive.visualtimer.model.Routine
+import com.calmdrive.visualtimer.service.MapsEtaBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,18 +37,29 @@ class TimerEngine(private val context: Context) {
     var isPaused = true
         private set
 
+    var isMapsSynced = false
+        private set
+
+    private var lastMapsEtaMinutes: Int? = null
     private val firedMilestones = mutableSetOf<String>()
 
     var onStateChanged: ((RenderState) -> Unit)? = null
 
     init {
         startRoutine(activeRoutine, announce = false, autoStart = false)
+        // If Google Maps was already navigating before CalmDrive started, pick up the live ETA right away
+        val liveMaps = MapsEtaBridge.currentSnapshot
+        if (prefs.mapsSyncEnabled && liveMaps.isNavigating && liveMaps.etaMinutes != null) {
+            updateMapsEtaMinutes(liveMaps.etaMinutes)
+        }
     }
 
     fun startRoutine(routine: Routine, announce: Boolean = true, autoStart: Boolean = false) {
         activeRoutine = routine
         prefs.activeRoutineId = routine.id
         isFirstStep = true
+        isMapsSynced = false
+        lastMapsEtaMinutes = null
         totalSec = routine.firstMins * 60
         remainingSec = totalSec
         isPaused = !autoStart
@@ -76,11 +88,22 @@ class TimerEngine(private val context: Context) {
 
     fun resetTimer() {
         isFirstStep = true
-        totalSec = activeRoutine.firstMins * 60
-        remainingSec = totalSec
-        isPaused = true
         firedMilestones.clear()
-        tickerJob?.cancel()
+        if (isMapsSynced && lastMapsEtaMinutes != null) {
+            // Re-anchor the full circle to the current live Maps ETA
+            val etaSec = (lastMapsEtaMinutes!! * 60).coerceAtLeast(60)
+            totalSec = etaSec
+            remainingSec = etaSec
+            isPaused = false
+            restartTicker()
+        } else {
+            isMapsSynced = false
+            lastMapsEtaMinutes = null
+            totalSec = activeRoutine.firstMins * 60
+            remainingSec = totalSec
+            isPaused = true
+            tickerJob?.cancel()
+        }
         notifyState()
     }
 
@@ -119,6 +142,8 @@ class TimerEngine(private val context: Context) {
     fun skipToThen() {
         if (!activeRoutine.thenTitle.isNullOrEmpty() && activeRoutine.thenMins > 0) {
             isFirstStep = false
+            isMapsSynced = false
+            lastMapsEtaMinutes = null
             totalSec = activeRoutine.thenMins * 60
             remainingSec = totalSec
             isPaused = false
@@ -136,15 +161,81 @@ class TimerEngine(private val context: Context) {
         }
     }
 
-    fun updateMapsEta(mapsEtaSec: Int) {
+    /**
+     * Auto-follows live Google Maps ETA updates (in whole minutes) using anti-jitter rules.
+     * For example, if Google Maps starts a 22-minute route, this sets a full 22-minute visual circle
+     * and smoothly counts down in lockstep with Maps.
+     */
+    fun updateMapsEtaMinutes(etaMinutes: Int) {
         if (!prefs.mapsSyncEnabled || !isFirstStep) return
-        if (mapsEtaSec <= 0) return
+        if (etaMinutes <= 0) return
 
-        remainingSec = mapsEtaSec
-        if (remainingSec > totalSec) {
-            totalSec = remainingSec
+        val wasMapsSynced = isMapsSynced
+        val next = MapsEtaSyncLogic.applyMapsEta(currentSyncState(), etaMinutes)
+        applySyncState(next)
+
+        if (!wasMapsSynced && next.isMapsSynced) {
+            firedMilestones.clear()
+        }
+
+        if (!isPaused && tickerJob?.isActive != true) {
+            restartTicker()
         }
         notifyState()
+    }
+
+    /**
+     * Backwards-compatible helper accepting seconds.
+     */
+    fun updateMapsEta(mapsEtaSec: Int) {
+        if (mapsEtaSec <= 0) return
+        val mins = ceil(mapsEtaSec / 60.0).toInt().coerceAtLeast(1)
+        updateMapsEtaMinutes(mins)
+    }
+
+    /**
+     * Simulates a Google Maps ETA (e.g., 22 minutes) from the phone companion app so
+     * parents can verify the exact visual timer experience without needing to drive.
+     */
+    fun simulateMapsEta(minutes: Int = 22) {
+        isFirstStep = true
+        isMapsSynced = false
+        lastMapsEtaMinutes = null
+        firedMilestones.clear()
+        MapsEtaBridge.publishEta(minutes, "$minutes min · Simulated Google Maps Route")
+        val next = MapsEtaSyncLogic.applyMapsEta(currentSyncState(), minutes)
+        applySyncState(next)
+        restartTicker()
+        notifyState()
+    }
+
+    fun onMapsNavigationEnded() {
+        if (!isMapsSynced) return
+        val next = MapsEtaSyncLogic.applyNavigationEnded(currentSyncState())
+        applySyncState(next)
+        if (isPaused) {
+            tickerJob?.cancel()
+        }
+        if (remainingSec <= 0) {
+            checkMilestones()
+        }
+        notifyState()
+    }
+
+    private fun currentSyncState() = MapsEtaSyncLogic.SyncState(
+        totalSec = totalSec,
+        remainingSec = remainingSec,
+        isPaused = isPaused,
+        isMapsSynced = isMapsSynced,
+        lastMapsEtaMinutes = lastMapsEtaMinutes
+    )
+
+    private fun applySyncState(state: MapsEtaSyncLogic.SyncState) {
+        totalSec = state.totalSec
+        remainingSec = state.remainingSec
+        isPaused = state.isPaused
+        isMapsSynced = state.isMapsSynced
+        lastMapsEtaMinutes = state.lastMapsEtaMinutes
     }
 
     private fun restartTicker() {
@@ -153,7 +244,8 @@ class TimerEngine(private val context: Context) {
             while (isActive) {
                 delay(1000)
                 if (!isPaused && remainingSec > 0) {
-                    remainingSec -= 1
+                    val next = MapsEtaSyncLogic.applyLocalTick(currentSyncState())
+                    applySyncState(next)
                     checkMilestones()
                     notifyState()
                 }
@@ -226,24 +318,43 @@ class TimerEngine(private val context: Context) {
         }
     }
 
-    fun getCurrentTitle(): String =
-        if (isFirstStep) activeRoutine.firstTitle else (activeRoutine.thenTitle ?: activeRoutine.firstTitle)
+    fun getCurrentTitle(): String = when {
+        isMapsSynced && isFirstStep -> "Maps Drive"
+        isFirstStep -> activeRoutine.firstTitle
+        else -> activeRoutine.thenTitle ?: activeRoutine.firstTitle
+    }
 
-    fun getCurrentIcon(): String =
-        if (isFirstStep) activeRoutine.firstIcon else (activeRoutine.thenIcon ?: "✨")
+    fun getCurrentIcon(): String = when {
+        isMapsSynced && isFirstStep -> "🗺️"
+        isFirstStep -> activeRoutine.firstIcon
+        else -> activeRoutine.thenIcon ?: "✨"
+    }
 
     fun formatTimeForKid(sec: Int): String {
         if (sec <= 0) return "Done!"
         return when (prefs.numberMode) {
             NumberMode.EXACT -> {
-                val m = sec / 60
-                val rem = sec % 60
-                String.format("%d:%02d", m, rem)
+                if (sec >= 3600) {
+                    val h = sec / 3600
+                    val m = (sec % 3600) / 60
+                    val s = sec % 60
+                    String.format("%d:%02d:%02d", h, m, s)
+                } else {
+                    val m = sec / 60
+                    val rem = sec % 60
+                    String.format("%d:%02d", m, rem)
+                }
             }
             NumberMode.ROUNDED -> {
                 if (sec > 60) {
                     val m = ceil(sec / 60.0).toInt()
-                    "$m min"
+                    if (m >= 60) {
+                        val hrs = m / 60
+                        val remMins = m % 60
+                        if (remMins == 0) "${hrs} hr" else "${hrs} hr ${remMins} min"
+                    } else {
+                        "$m min"
+                    }
                 } else if (sec > 10) {
                     val ten = ceil(sec / 10.0).toInt() * 10
                     "${ten}s"
@@ -268,7 +379,8 @@ class TimerEngine(private val context: Context) {
             currentIcon = getCurrentIcon(),
             formattedTime = formatTimeForKid(remainingSec),
             thenTitle = activeRoutine.thenTitle,
-            thenIcon = activeRoutine.thenIcon
+            thenIcon = activeRoutine.thenIcon,
+            isMapsSynced = isMapsSynced
         )
     }
 

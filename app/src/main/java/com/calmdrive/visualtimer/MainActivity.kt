@@ -26,10 +26,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.calmdrive.visualtimer.data.PreferencesRepository
 import com.calmdrive.visualtimer.engine.HarmonicChimePlayer
 import com.calmdrive.visualtimer.engine.RenderState
@@ -41,6 +46,7 @@ import com.calmdrive.visualtimer.model.PaletteTheme
 import com.calmdrive.visualtimer.model.Routine
 import com.calmdrive.visualtimer.model.VisualStyle
 import com.calmdrive.visualtimer.service.CalmDriveMediaService
+import com.calmdrive.visualtimer.service.MapsEtaBridge
 import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
@@ -126,7 +132,16 @@ fun CompanionAppScreen(
     onTestVoice: () -> Unit,
     onRequestNotificationAccess: () -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     var renderState by remember { mutableStateOf<RenderState?>(null) }
+    var mapsSnapshot by remember { mutableStateOf(MapsEtaBridge.currentSnapshot) }
+    var hasNotificationAccess by remember {
+        mutableStateOf(
+            NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+        )
+    }
     var currentStyle by remember { mutableStateOf(prefs.visualStyle) }
     var currentNumberMode by remember { mutableStateOf(prefs.numberMode) }
     var currentPalette by remember { mutableStateOf(prefs.paletteTheme) }
@@ -138,13 +153,26 @@ fun CompanionAppScreen(
     var showEditDialog by remember { mutableStateOf(false) }
     var routineToDelete by remember { mutableStateOf<Routine?>(null) }
 
-    // Poll engine state
+    // Re-check Notification Access permission immediately when returning from Android Settings
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationAccess =
+                    NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Poll engine & MapsEtaBridge state
     LaunchedEffect(Unit) {
         while (true) {
             val engine = CalmDriveMediaService.instance?.timerEngine
             if (engine != null) {
                 renderState = engine.buildCurrentState()
             }
+            mapsSnapshot = MapsEtaBridge.currentSnapshot
             delay(250)
         }
     }
@@ -203,56 +231,71 @@ fun CompanionAppScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    val bitmap: Bitmap? = renderState?.let { TimerArtworkRenderer.render(it) }
+                    val bitmap: Bitmap? = remember(renderState) {
+                        renderState?.let { TimerArtworkRenderer.render(it) }
+                    }
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap.asImageBitmap(),
                             contentDescription = "Visual Timer Artwork",
                             modifier = Modifier
-                                .size(110.dp)
+                                .size(116.dp)
                                 .clip(RoundedCornerShape(16.dp))
                                 .border(1.dp, Color(0x22FFFFFF), RoundedCornerShape(16.dp))
                         )
                     } else {
                         Box(
                             modifier = Modifier
-                                .size(110.dp)
+                                .size(116.dp)
                                 .background(Color(0xFF0F131C), RoundedCornerShape(16.dp))
                         )
                     }
 
                     Column(modifier = Modifier.weight(1f)) {
-                        val isFirst = renderState?.isFirstStep ?: true
+                        val state = renderState
+                        val isFirst = state?.isFirstStep ?: true
+                        val isPaused = state?.isPaused ?: true
+                        val isAtStart = state != null && state.remainingSec == state.totalSec
+                        val isMapsSynced = state?.isMapsSynced == true
+
+                        val (pillText, pillBg, pillFg) = when {
+                            isMapsSynced && !isPaused -> Triple("🗺️ LIVE MAPS SYNC", Color(0x2E38BDF8), Color(0xFF38BDF8))
+                            !isFirst -> Triple("THEN • STEP 2", Color(0x29A78BFA), Color(0xFFA78BFA))
+                            isPaused && isAtStart -> Triple("FIRST • READY", Color(0x298AB4F8), Color(0xFF8AB4F8))
+                            isPaused -> Triple("FIRST • PAUSED", Color(0x29FBBF24), Color(0xFFFBBF24))
+                            else -> Triple("FIRST • RUNNING", Color(0x2934D399), Color(0xFF34D399))
+                        }
+
                         Surface(
                             shape = RoundedCornerShape(99.dp),
-                            color = if (isFirst) Color(0x2934D399) else Color(0x29A78BFA)
+                            color = pillBg
                         ) {
                             Text(
-                                text = if (isFirst) "FIRST • RUNNING" else "THEN • STEP 2",
+                                text = pillText,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isFirst) Color(0xFF34D399) else Color(0xFFA78BFA)
+                                color = pillFg
                             )
                         }
 
                         Text(
-                            text = "${renderState?.currentIcon ?: "🚗"} ${renderState?.currentTitle ?: "Timer"}",
+                            text = "${state?.currentIcon ?: "🚗"} ${state?.currentTitle ?: "Timer"}",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
 
                         Text(
-                            text = renderState?.formattedTime ?: "0:00",
+                            text = state?.formattedTime?.ifEmpty { "Visual Only" } ?: "0:00",
                             fontSize = 24.sp,
                             fontWeight = FontWeight.ExtraBold,
                             color = Color.White
                         )
 
-                        if (!renderState?.thenTitle.isNullOrEmpty() && isFirst) {
+                        if (!state?.thenTitle.isNullOrEmpty() && isFirst) {
                             Text(
-                                text = "Then: ${renderState?.thenIcon ?: ""} ${renderState?.thenTitle}",
+                                text = "Then: ${state?.thenIcon ?: ""} ${state?.thenTitle}",
                                 fontSize = 11.sp,
                                 color = Color(0xFF8AB4F8)
                             )
@@ -283,7 +326,7 @@ fun CompanionAppScreen(
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8AB4F8))
                             ) {
                                 Text(
-                                    if (renderState?.isPaused == true) "▶ Start" else "⏸ Pause",
+                                    if (isPaused) "▶ Start" else "⏸ Pause",
                                     fontSize = 12.sp,
                                     color = Color(0xFF09101D),
                                     fontWeight = FontWeight.Bold
@@ -300,6 +343,125 @@ fun CompanionAppScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Google Maps Live ETA Auto-Sync Card (Primary Feature)
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF191E2B)),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (hasNotificationAccess && mapsSyncEnabled) Color(0x4438BDF8) else Color(0x44FBBF24)
+                )
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("🗺️ Google Maps Live ETA Sync", fontWeight = FontWeight.Bold, color = Color.White)
+                            Text(
+                                "Auto-mirrors Google Maps ETA (e.g., 22 min → 22 min dial)",
+                                fontSize = 11.sp,
+                                color = Color(0xFFA2ADC2)
+                            )
+                        }
+                        Switch(
+                            checked = mapsSyncEnabled,
+                            onCheckedChange = { enabled ->
+                                mapsSyncEnabled = enabled
+                                prefs.mapsSyncEnabled = enabled
+                                if (enabled) {
+                                    val live = MapsEtaBridge.currentSnapshot
+                                    if (live.isNavigating && live.etaMinutes != null) {
+                                        CalmDriveMediaService.instance?.timerEngine?.updateMapsEtaMinutes(live.etaMinutes)
+                                    }
+                                }
+                            }
+                        )
+                    }
+
+                    // Live Permission & Connection Diagnostics Pill
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (hasNotificationAccess) Color(0x1A34D399) else Color(0x24FBBF24)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = if (hasNotificationAccess) {
+                                    "✅ Notification Access Granted"
+                                } else {
+                                    "⚠️ Notification Access Required for Google Maps"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (hasNotificationAccess) Color(0xFF34D399) else Color(0xFFFBBF24)
+                            )
+                            val liveStatus = when {
+                                !hasNotificationAccess -> "Tap the button below and enable CalmDrive so it can read Google Maps ETA."
+                                !mapsSyncEnabled -> "Maps Sync is toggled off."
+                                mapsSnapshot.isNavigating && mapsSnapshot.etaMinutes != null ->
+                                    "🛰️ Live from Google Maps: ${mapsSnapshot.etaMinutes} min"
+                                else -> "⏳ Listening — Start a route in Google Maps to auto-sync"
+                            }
+                            Text(
+                                text = liveStatus,
+                                fontSize = 11.sp,
+                                color = Color(0xFFD7E0F0)
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onRequestNotificationAccess,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (hasNotificationAccess) Color(0x1EFFFFFF) else Color(0xFF38BDF8)
+                            )
+                        ) {
+                            Text(
+                                text = if (hasNotificationAccess) "⚙️ Permissions" else "Grant Access",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (hasNotificationAccess) Color.White else Color(0xFF09101D)
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                CalmDriveMediaService.instance?.timerEngine?.simulateMapsEta(22)
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0x2938BDF8))
+                        ) {
+                            Text(
+                                text = "🧪 Test 22m ETA",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF38BDF8)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = "🚗 Android Auto Tip: Tap Google Maps on your car's sidebar rail so CalmDrive stays docked in the split-screen card beside your map.",
+                        fontSize = 10.sp,
+                        color = Color(0xFF8A95AA),
+                        lineHeight = 14.sp
+                    )
                 }
             }
         }
@@ -482,49 +644,7 @@ fun CompanionAppScreen(
             }
         }
 
-        // Section 3: Google Maps ETA Sync
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF191E2B))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("🛰️ 3. Google Maps ETA Sync", fontWeight = FontWeight.Bold, color = Color.White)
-                            Text(
-                                "Auto-adjusts countdown if traffic slows down",
-                                fontSize = 11.sp,
-                                color = Color(0xFFA2ADC2)
-                            )
-                        }
-                        Switch(
-                            checked = mapsSyncEnabled,
-                            onCheckedChange = {
-                                mapsSyncEnabled = it
-                                prefs.mapsSyncEnabled = it
-                            }
-                        )
-                    }
-
-                    Button(
-                        onClick = onRequestNotificationAccess,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0x2538BDF8))
-                    ) {
-                        Text("⚙️ Check / Grant Notification Access for Maps", fontSize = 12.sp, color = Color(0xFF38BDF8))
-                    }
-                }
-            }
-        }
-
-        // Section 4: "First -> Then" Routines
+        // Section 3: "First -> Then" Routines
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -532,7 +652,7 @@ fun CompanionAppScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column {
-                    Text("📋 4. First → Then Car Routines", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("📋 3. First → Then Car Routines", fontWeight = FontWeight.Bold, color = Color.White)
                     Text("Tap ✏️ to edit or 🗑️ to delete", fontSize = 11.sp, color = Color(0xFFA2ADC2))
                 }
                 Button(

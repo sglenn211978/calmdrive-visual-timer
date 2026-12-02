@@ -1,9 +1,13 @@
 package com.calmdrive.visualtimer.service
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.support.v4.media.MediaBrowserCompat
 import android.support.v4.media.MediaDescriptionCompat
 import android.support.v4.media.MediaMetadataCompat
@@ -46,6 +50,22 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
         private set
     private lateinit var prefs: PreferencesRepository
     private val silentKeepAlive = SilentKeepAlivePlayer()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var isForegroundStarted = false
+    private var lastPushedState: RenderState? = null
+    private var lastArtworkPushAtMs: Long = 0L
+
+    private val mapsBridgeListener: (MapsEtaBridge.MapsEtaSnapshot) -> Unit = { snapshot ->
+        mainHandler.post {
+            if (!prefs.mapsSyncEnabled) return@post
+            if (snapshot.isNavigating && snapshot.etaMinutes != null) {
+                timerEngine.updateMapsEtaMinutes(snapshot.etaMinutes)
+            } else if (!snapshot.isNavigating) {
+                timerEngine.onMapsNavigationEnded()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -71,10 +91,13 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
             updateMediaSessionAndNotification(renderState)
         }
 
+        // Subscribe to live Google Maps ETA updates (handles trips started before or after service launch)
+        MapsEtaBridge.addListener(mapsBridgeListener)
+
         // Start silent keep-alive audio so Android Auto immediately recognizes
         // CalmDrive as active media and persistently docks the card beside Google Maps.
         silentKeepAlive.start()
-        updateMediaSessionAndNotification(timerEngine.buildCurrentState())
+        updateMediaSessionAndNotification(timerEngine.buildCurrentState(), forceMetadataPush = true)
     }
 
     private val sessionCallback = object : MediaSessionCompat.Callback() {
@@ -129,19 +152,58 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
         }
     }
 
-    private fun updateMediaSessionAndNotification(state: RenderState) {
-        // 1. Generate 512x512 Bitmap Artwork for Coolwalk Media Card
-        val artwork = TimerArtworkRenderer.render(state)
+    private fun shouldPushMetadata(state: RenderState, nowMs: Long, force: Boolean): Boolean {
+        if (force) return true
+        val prev = lastPushedState ?: return true
+
+        // Always push immediately on any structural, mode, or visible label change
+        if (prev.isPaused != state.isPaused ||
+            prev.isMapsSynced != state.isMapsSynced ||
+            prev.visualStyle != state.visualStyle ||
+            prev.numberMode != state.numberMode ||
+            prev.paletteTheme != state.paletteTheme ||
+            prev.isFirstStep != state.isFirstStep ||
+            prev.currentTitle != state.currentTitle ||
+            prev.formattedTime != state.formattedTime ||
+            prev.totalSec != state.totalSec ||
+            (prev.remainingSec > 0 && state.remainingSec <= 0)
+        ) {
+            return true
+        }
+
+        // Throttle intermediate visual-wedge ticks to avoid Android Auto Binder IPC throttling
+        val intervalMs = when {
+            state.remainingSec <= 60 -> 2000L
+            else -> 5000L
+        }
+        return (nowMs - lastArtworkPushAtMs) >= intervalMs
+    }
+
+    private fun updateMediaSessionAndNotification(state: RenderState, forceMetadataPush: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
+        val pushMetadata = shouldPushMetadata(state, nowMs, forceMetadataPush)
 
         val titleText = when {
-            state.remainingSec <= 0 -> "🎉 Arrived • ${state.currentTitle} ${state.currentIcon}"
-            state.remainingSec == state.totalSec && state.isPaused -> "Ready • ${state.currentTitle} ${state.currentIcon}"
+            state.remainingSec <= 0 -> "🎉 Arrived • ${state.currentTitle}"
+            state.isMapsSynced -> {
+                if (state.numberMode == NumberMode.NONE) "Google Maps 🗺️"
+                else "${state.formattedTime} • Google Maps 🗺️"
+            }
+            state.remainingSec == state.totalSec && state.isPaused ->
+                "Ready • ${state.currentTitle} ${state.currentIcon}"
             state.numberMode == NumberMode.NONE -> "${state.currentTitle} ${state.currentIcon}"
             else -> "${state.formattedTime} left • ${state.currentTitle} ${state.currentIcon}"
         }
 
         val subtitleText = when {
             state.remainingSec <= 0 -> "Routine Complete"
+            state.isMapsSynced && !state.isPaused -> {
+                if (state.isFirstStep && !state.thenTitle.isNullOrEmpty()) {
+                    "Live Maps ETA • Next: ${state.thenIcon ?: "✨"} ${state.thenTitle}"
+                } else {
+                    "Synced with Google Maps ETA"
+                }
+            }
             state.remainingSec == state.totalSec && state.isPaused -> "Tap Play to begin countdown"
             state.isPaused -> "⏸ Paused (Tap Play to resume)"
             state.isFirstStep && !state.thenTitle.isNullOrEmpty() ->
@@ -150,53 +212,75 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
             else -> "Visual Timer Active"
         }
 
-        // 2. Update MediaMetadataCompat
-        // Setting METADATA_KEY_DURATION to -1L tells Android Auto this is a live non-seekable stream,
-        // which completely eliminates the Material UI squiggly track seekbar.
-        val metadata = MediaMetadataCompat.Builder()
-            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, titleText)
-            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitleText)
-            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "CalmDrive")
-            .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, -1L)
-            .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
-            .build()
-        mediaSession.setMetadata(metadata)
-
-        // 3. Configure PlaybackStateCompat with exactly 3 intuitive car controls:
-        // [ ↺ Reset ] [ ▶ Play / ⏸ Pause ] [ +1m ]
-        val playbackStateVal = if (state.isPaused) {
-            PlaybackStateCompat.STATE_PAUSED
-        } else {
-            PlaybackStateCompat.STATE_PLAYING
+        // 1 & 2. Push fresh immutable 512x512 Bitmap + Metadata (throttled for Android Auto IPC stability)
+        if (pushMetadata) {
+            val artwork = TimerArtworkRenderer.render(state)
+            // Setting METADATA_KEY_DURATION to -1L marks this as a live non-seekable stream,
+            // which eliminates Android Auto's Material UI squiggly track seekbar.
+            val metadata = MediaMetadataCompat.Builder()
+                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, titleText)
+                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, subtitleText)
+                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, "CalmDrive")
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, -1L)
+                .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
+                .build()
+            mediaSession.setMetadata(metadata)
+            lastArtworkPushAtMs = nowMs
         }
 
-        val stateBuilder = PlaybackStateCompat.Builder()
-            .setActions(
-                PlaybackStateCompat.ACTION_PLAY or
-                PlaybackStateCompat.ACTION_PAUSE or
-                PlaybackStateCompat.ACTION_PLAY_PAUSE
-            )
-            .setState(playbackStateVal, PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN, if (state.isPaused) 0f else 1f)
-            .addCustomAction(
-                PlaybackStateCompat.CustomAction.Builder(
-                    ACTION_RESET,
-                    getString(R.string.action_reset),
-                    R.drawable.ic_reset
-                ).build()
-            )
-            .addCustomAction(
-                PlaybackStateCompat.CustomAction.Builder(
-                    ACTION_ADD_1M,
-                    getString(R.string.action_plus_1m),
-                    R.drawable.ic_plus_1m
-                ).build()
-            )
+        // 3. Update PlaybackStateCompat when play/pause state or initial push changes
+        val playbackChanged = lastPushedState == null || lastPushedState?.isPaused != state.isPaused
+        if (pushMetadata || playbackChanged) {
+            val playbackStateVal = if (state.isPaused) {
+                PlaybackStateCompat.STATE_PAUSED
+            } else {
+                PlaybackStateCompat.STATE_PLAYING
+            }
 
-        mediaSession.setPlaybackState(stateBuilder.build())
+            // Exactly 3 intuitive car controls: [ ↺ Reset ] [ ▶ Play / ⏸ Pause ] [ +1m ]
+            val stateBuilder = PlaybackStateCompat.Builder()
+                .setActions(
+                    PlaybackStateCompat.ACTION_PLAY or
+                    PlaybackStateCompat.ACTION_PAUSE or
+                    PlaybackStateCompat.ACTION_PLAY_PAUSE
+                )
+                .setState(
+                    playbackStateVal,
+                    PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
+                    if (state.isPaused) 0f else 1f
+                )
+                .addCustomAction(
+                    PlaybackStateCompat.CustomAction.Builder(
+                        ACTION_RESET,
+                        getString(R.string.action_reset),
+                        R.drawable.ic_reset
+                    ).build()
+                )
+                .addCustomAction(
+                    PlaybackStateCompat.CustomAction.Builder(
+                        ACTION_ADD_1M,
+                        getString(R.string.action_plus_1m),
+                        R.drawable.ic_plus_1m
+                    ).build()
+                )
 
-        // 4. Update Foreground Service Notification
-        val notification = buildForegroundNotification(titleText, subtitleText)
-        startForeground(NOTIFICATION_ID, notification)
+            mediaSession.setPlaybackState(stateBuilder.build())
+        }
+
+        // 4. Start foreground once; update notification only when metadata/state actually pushed
+        if (!isForegroundStarted) {
+            val notification = buildForegroundNotification(titleText, subtitleText)
+            startForeground(NOTIFICATION_ID, notification)
+            isForegroundStarted = true
+        } else if (pushMetadata || playbackChanged) {
+            val notification = buildForegroundNotification(titleText, subtitleText)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIFICATION_ID, notification)
+        }
+
+        if (pushMetadata) {
+            lastPushedState = state
+        }
     }
 
     private fun buildForegroundNotification(title: String, subtitle: String): Notification {
@@ -232,7 +316,7 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
                     .setMediaSession(mediaSession.sessionToken)
                     .setShowActionsInCompactView(0)
             )
-            .setOngoing(!timerEngine.isPaused)
+            .setOngoing(!timerEngine.isPaused || timerEngine.isMapsSynced)
             .setOnlyAlertOnce(true)
             .build()
     }
@@ -300,6 +384,7 @@ class CalmDriveMediaService : MediaBrowserServiceCompat() {
 
     override fun onDestroy() {
         super.onDestroy()
+        MapsEtaBridge.removeListener(mapsBridgeListener)
         silentKeepAlive.release()
         timerEngine.release()
         mediaSession.release()

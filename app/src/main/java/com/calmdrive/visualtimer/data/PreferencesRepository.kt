@@ -36,7 +36,7 @@ class PreferencesRepository(context: Context) {
         set(value) = prefs.edit().putBoolean("voice_enabled", value).apply()
 
     var mapsSyncEnabled: Boolean
-        get() = prefs.getBoolean("maps_sync_enabled", false)
+        get() = prefs.getBoolean("maps_sync_enabled", true)
         set(value) = prefs.edit().putBoolean("maps_sync_enabled", value).apply()
 
     var activeRoutineId: String

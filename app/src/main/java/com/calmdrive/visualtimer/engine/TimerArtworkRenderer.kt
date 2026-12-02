@@ -27,16 +27,22 @@ data class RenderState(
     val currentIcon: String,
     val formattedTime: String,
     val thenTitle: String?,
-    val thenIcon: String?
+    val thenIcon: String?,
+    val isMapsSynced: Boolean = false
 )
 
 object TimerArtworkRenderer {
 
     private const val SIZE = 512
-    private val cachedBitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
-    private val canvas = Canvas(cachedBitmap)
+    private val renderLock = Any()
+    private val scratchBitmap = Bitmap.createBitmap(SIZE, SIZE, Bitmap.Config.ARGB_8888)
+    private val canvas = Canvas(scratchBitmap)
 
-    fun render(state: RenderState): Bitmap {
+    /**
+     * Thread-safely renders the visual timer artwork and returns an immutable [Bitmap] copy
+     * so Android Auto IPC and Jetpack Compose never alias or corrupt the same buffer.
+     */
+    fun render(state: RenderState): Bitmap = synchronized(renderLock) {
         val w = SIZE.toFloat()
         val h = SIZE.toFloat()
         canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
@@ -45,31 +51,23 @@ object TimerArtworkRenderer {
             (state.remainingSec.toFloat() / state.totalSec.toFloat()).coerceIn(0f, 1f)
         } else 0f
 
-        val (stageColor, stageDot) = when {
-            state.remainingSec <= 0 -> Pair(state.paletteTheme.doneColor, "🎉")
-            ratio <= 0.18f -> Pair(state.paletteTheme.lowColor, state.paletteTheme.lowDot)
-            ratio <= 0.45f -> Pair(state.paletteTheme.midColor, state.paletteTheme.midDot)
-            else -> Pair(state.paletteTheme.highColor, state.paletteTheme.highDot)
+        val stageColor = when {
+            state.remainingSec <= 0 -> state.paletteTheme.doneColor
+            ratio <= 0.18f -> state.paletteTheme.lowColor
+            ratio <= 0.45f -> state.paletteTheme.midColor
+            else -> state.paletteTheme.highColor
         }
 
-        // 1. High-Contrast Deep Card Background
+        // 1. High-Contrast Deep Card Background (ultra-legible in daylight car glare)
         val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
-                w * 0.5f, h * 0.45f, w * 0.75f,
-                intArrayOf(0xFF192132.toInt(), 0xFF0C1018.toInt()),
-                floatArrayOf(0.15f, 1f),
+                w * 0.5f, h * 0.5f, w * 0.72f,
+                intArrayOf(0xFF141B2D.toInt(), 0xFF0A0E18.toInt()),
+                floatArrayOf(0.2f, 1f),
                 Shader.TileMode.CLAMP
             )
         }
         canvas.drawRect(0f, 0f, w, h, bgPaint)
-
-        // Subtle ambient ring glow
-        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = stageColor
-            alpha = 40
-            style = Paint.Style.FILL
-        }
-        canvas.drawCircle(w * 0.5f, h * 0.44f, w * 0.36f, glowPaint)
 
         // 2. Render Selected Style
         if (state.remainingSec <= 0) {
@@ -82,7 +80,7 @@ object TimerArtworkRenderer {
             }
         }
 
-        return cachedBitmap
+        scratchBitmap.copy(Bitmap.Config.ARGB_8888, false)
     }
 
     private fun drawShrinkingDisc(
@@ -95,10 +93,10 @@ object TimerArtworkRenderer {
     ) {
         val cx = w * 0.5f
         val cy = h * 0.5f
-        val outerR = w * 0.43f
-        val innerR = w * 0.22f
+        val outerR = w * 0.44f
+        val innerR = w * 0.275f
 
-        // 12 Clock Tick Marks
+        // 12 Crisp Clock Tick Marks around outer rim
         val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -107,8 +105,8 @@ object TimerArtworkRenderer {
             val angle = (i.toFloat() / 12f) * Math.PI.toFloat() * 2f - Math.PI.toFloat() / 2f
             val isQuarter = i % 3 == 0
             val r1 = outerR + 6f
-            val r2 = outerR + (if (isQuarter) 24f else 16f)
-            tickPaint.color = if (isQuarter) 0x99FFFFFF.toInt() else 0x44FFFFFF
+            val r2 = outerR + (if (isQuarter) 20f else 13f)
+            tickPaint.color = if (isQuarter) 0xAAFFFFFF.toInt() else 0x44FFFFFF
             tickPaint.strokeWidth = if (isQuarter) 5f else 3f
             c.drawLine(
                 cx + cos(angle) * r1, cy + sin(angle) * r1,
@@ -117,14 +115,14 @@ object TimerArtworkRenderer {
             )
         }
 
-        // Empty track ring
+        // High-Contrast Empty Track Ring
         val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x22FFFFFF
+            color = 0xFF212B3F.toInt()
             style = Paint.Style.FILL
         }
         c.drawCircle(cx, cy, outerR, trackPaint)
 
-        // Shrinking Wedge Arc (Time Timer)
+        // Bold Shrinking Wedge Arc (Full-Circle Trip Dial)
         val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = stageColor
             style = Paint.Style.FILL
@@ -132,37 +130,110 @@ object TimerArtworkRenderer {
         val arcRect = RectF(cx - outerR, cy - outerR, cx + outerR, cy + outerR)
         c.drawArc(arcRect, -90f, ratio * 360f, true, discPaint)
 
+        // Subtle outer border for clean separation
+        val outerBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = 0x33FFFFFF
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+        c.drawCircle(cx, cy, outerR, outerBorderPaint)
+
         // Center Hub Circle
         val hubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xFF0F1523.toInt()
+            color = 0xFF0B101B.toInt()
             style = Paint.Style.FILL
         }
         c.drawCircle(cx, cy, innerR, hubPaint)
 
         val hubStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0x55FFFFFF
+            color = if (state.isPaused) 0xFFFBBF24.toInt() else 0x55FFFFFF
             style = Paint.Style.STROKE
-            strokeWidth = 5f
+            strokeWidth = if (state.isPaused) 6f else 4f
         }
         c.drawCircle(cx, cy, innerR, hubStrokePaint)
 
-        // Activity Icon in Center Hub
-        val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = if (state.numberMode == NumberMode.NONE) w * 0.18f else w * 0.14f
-            textAlign = Paint.Align.CENTER
-        }
-        val iconY = if (state.numberMode == NumberMode.NONE) cy + (w * 0.06f) else cy - (w * 0.01f)
-        c.drawText(state.currentIcon, cx, iconY, iconPaint)
+        if (state.numberMode == NumberMode.NONE) {
+            // Visual-only mode: large centered activity or maps icon
+            val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = w * 0.22f
+                textAlign = Paint.Align.CENTER
+            }
+            val iconFm = iconPaint.fontMetrics
+            val iconY = cy - (iconFm.ascent + iconFm.descent) / 2f
+            val iconText = if (state.isMapsSynced) "🗺️" else state.currentIcon
+            c.drawText(iconText, cx, iconY, iconPaint)
+        } else {
+            val (bigNumber, unitLabel) = formatDiscReadout(state.remainingSec, state.numberMode)
 
-        // Bold Number Readout below icon
-        if (state.numberMode != NumberMode.NONE) {
-            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            // Small crisp icon tucked neatly at top of hub (never overlaps digits)
+            val badgeIcon = if (state.isMapsSynced) "🗺️" else state.currentIcon
+            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = w * 0.08f
+                textAlign = Paint.Align.CENTER
+            }
+            c.drawText(badgeIcon, cx, cy - innerR * 0.44f, badgePaint)
+
+            // Huge Bold Backseat-Readable Number (e.g. "22")
+            val numberSize = when {
+                bigNumber.length >= 5 -> w * 0.145f // e.g. "22:00"
+                bigNumber.length >= 4 -> w * 0.175f // e.g. "1:22" or "9:45"
+                else -> w * 0.24f // e.g. "22" or "5"
+            }
+            val numberPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = w * 0.075f
+                textSize = numberSize
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 textAlign = Paint.Align.CENTER
             }
-            c.drawText(state.formattedTime, cx, cy + (w * 0.11f), textPaint)
+            val numFm = numberPaint.fontMetrics
+            val numCenterY = cy + innerR * 0.08f - (numFm.ascent + numFm.descent) / 2f
+            c.drawText(bigNumber, cx, numCenterY, numberPaint)
+
+            // Crisp Unit Label underneath (e.g. "MIN" or "PAUSED")
+            val bottomLabel = if (state.isPaused) "PAUSED" else unitLabel
+            val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (state.isPaused) 0xFFFBBF24.toInt() else 0xFFCBD5E1.toInt()
+                textSize = w * 0.062f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                letterSpacing = 0.08f
+                textAlign = Paint.Align.CENTER
+            }
+            c.drawText(bottomLabel, cx, cy + innerR * 0.72f, unitPaint)
+        }
+    }
+
+    private fun formatDiscReadout(remainingSec: Int, mode: NumberMode): Pair<String, String> {
+        val sec = remainingSec.coerceAtLeast(0)
+        return when (mode) {
+            NumberMode.EXACT -> {
+                if (sec >= 3600) {
+                    val hrs = sec / 3600
+                    val mins = (sec % 3600) / 60
+                    Pair(String.format("%d:%02d", hrs, mins), "HR:MIN")
+                } else {
+                    val m = sec / 60
+                    val s = sec % 60
+                    Pair(String.format("%d:%02d", m, s), "MIN:SEC")
+                }
+            }
+            NumberMode.ROUNDED -> {
+                if (sec > 60) {
+                    val totalMins = kotlin.math.ceil(sec / 60.0).toInt()
+                    if (totalMins >= 60) {
+                        val hrs = totalMins / 60
+                        val mins = totalMins % 60
+                        Pair(String.format("%d:%02d", hrs, mins), "HR:MIN")
+                    } else {
+                        Pair("$totalMins", "MIN")
+                    }
+                } else if (sec > 10) {
+                    val tens = kotlin.math.ceil(sec / 10.0).toInt() * 10
+                    Pair("$tens", "SEC")
+                } else {
+                    Pair("$sec", "SEC")
+                }
+            }
+            NumberMode.NONE -> Pair("", "")
         }
     }
 
